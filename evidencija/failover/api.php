@@ -12,9 +12,10 @@ function antwort(int $kod, $daten): void
     exit;
 }
 
-function fo(string $befehl, bool $sperre = true): array
+function fo(string $befehl, bool $sperre = true, string $arg = ''): array
 {
-    $cmd = ($sperre ? 'flock -o -w 120 ' . LOCK . ' ' : '') . FO . ' ' . escapeshellarg($befehl) . ' 2>&1';
+    $cmd = ($sperre ? 'flock -o -w 120 ' . LOCK . ' ' : '') . FO . ' ' . escapeshellarg($befehl)
+        . ($arg !== '' ? ' ' . escapeshellarg($arg) : '') . ' 2>&1';
     exec($cmd, $out, $rc);
     return [$rc, implode("\n", $out)];
 }
@@ -65,6 +66,43 @@ if ($metoda === 'GET' && $put === '/snimka') {
     readfile($f);
     @unlink($f);
     exit;
+}
+
+// Kopie in Stücken: 1. „nova“ erstellt sie und nennt Größe + Prüfsumme, 2. „dio“ liefert ein Stück, 3. „gotovo“ löscht sie.
+const IZLAZ = '/data/failover/izlaz.';
+if ($metoda === 'GET' && $put === '/snimka/nova') {
+    if (trim((string) @file_get_contents('/data/failover/uloga')) !== 'aktivan') {
+        antwort(409, ['greska' => 'nicht aktiv']);
+    }
+    $seit = (string) ($_GET['seit'] ?? '');
+    if ($seit !== '' && !ctype_digit($seit)) {
+        antwort(400, ['greska' => 'seit']);
+    }
+    array_map('unlink', glob(IZLAZ . '*') ?: []); // immer nur eine Kopie bereithalten
+    [$rc, $out] = fo('snimka', true, $seit);
+    $f = trim((string) array_slice(explode("\n", $out), -1)[0]);
+    $id = bin2hex(random_bytes(8));
+    if ($rc !== 0 || !is_file($f) || !rename($f, IZLAZ . $id)) {
+        antwort(500, ['greska' => 'Kopie fehlgeschlagen', 'log' => $out]);
+    }
+    antwort(200, ['id' => $id, 'velicina' => filesize(IZLAZ . $id), 'sha256' => hash_file('sha256', IZLAZ . $id)]);
+}
+if ($metoda === 'GET' && $put === '/snimka/dio') {
+    $id = (string) ($_GET['id'] ?? '');
+    $od = (int) ($_GET['od'] ?? -1);
+    $n = (int) ($_GET['n'] ?? 0);
+    if (!preg_match('/^[0-9a-f]{16}$/', $id) || $od < 0 || $n < 1 || $n > 4194304 || !is_file(IZLAZ . $id)) {
+        antwort(404, ['greska' => 'Stück unbekannt']);
+    }
+    $dio = (string) file_get_contents(IZLAZ . $id, false, null, $od, $n);
+    header('Content-Type: application/octet-stream');
+    header('Content-Length: ' . strlen($dio));
+    echo $dio;
+    exit;
+}
+if ($metoda === 'POST' && $put === '/snimka/gotovo') {
+    array_map('unlink', glob(IZLAZ . '*') ?: []);
+    antwort(200, ['ok' => true]);
 }
 
 $post = [

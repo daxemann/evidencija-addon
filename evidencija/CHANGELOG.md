@@ -1,3 +1,8 @@
+## 1.83.0.3
+- Failover: Die Kopie wird in 1-MB-Stücken geholt. Reißt die Verbindung zwischen den Servern ab, geht es beim letzten Stück weiter (bisher war der ganze Wechsel bzw. Sync gescheitert).
+- Failover: Beim Wechsel wird die Kopie zuerst geholt, während die Seite weiterläuft. Im Wartungsmodus werden nur noch die letzten Änderungen übertragen. Ein Fehler beim Holen der Kopie unterbricht die Seite nicht mehr.
+- Failover: Sync-Fehler des Standby-Servers erscheinen auch beim aktiven Server im Dashboard; ein abgebrochener Wechsel wird dort gemeldet.
+
 ## 1.83.0.2
 - Add-on wird beim Stoppen und Aktualisieren sauber beendet (bisher nach 10 s hart abgebrochen, Exit 137). Dadurch wird der Partner-Server jetzt wirklich vorgewarnt und die öffentliche Adresse ordentlich abgemeldet.
 - Failover: nach einem angekündigten Neustart gilt wieder die normale Wartezeit (5 min statt 30 min), sobald der Partner zurück ist.

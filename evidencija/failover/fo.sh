@@ -187,22 +187,67 @@ melde() { # melde "Titel" "Text"
 }
 
 # ---------------------------------------------------------------- Kopie (Snapshot)
-snimka() { # erzeugt Snapshot, gibt Pfad aus
-  local t; t=$(mktemp -d "$FO/snimka.XXXX")
+snimka() { # snimka [seit] – erzeugt Snapshot, gibt Pfad aus. seit = Unix-Zeit: nur seither geänderte Dateien (Datenbank immer)
+  local seit=${1:-} t neuer=() rc; t=$(mktemp -d "$FO/snimka.XXXX")
+  [ -n "$seit" ] && neuer=(--newer="@$((seit - 2))")
   touch /data/javna_adresa; mkdir -p /data/tailscale
   php /failover/snimka.php "$t" "$(verzija)" "$LOK" >/dev/null || { rm -rf "$t"; return 1; }
-  tar czf "$t.tgz" -C /data --exclude='Podaci/evidencija.db' --exclude='Podaci/evidencija.db-*' \
-      --exclude='Podaci/kopije' Podaci tailscale javna_adresa -C "$t" evidencija.db meta.json 2>/dev/null \
-    || { rm -rf "$t" "$t.tgz"; return 1; }
-  rm -rf "$t"
+  popis_datoteka /data/Podaci > "$t/popis.txt"
+  tar czf "$t.tgz" "${neuer[@]}" --exclude='Podaci/evidencija.db' --exclude='Podaci/evidencija.db-*' \
+      --exclude='Podaci/kopije' -C /data Podaci tailscale javna_adresa -C "$t" evidencija.db meta.json popis.txt 2>/dev/null
+  rc=$?; rm -rf "$t"
+  # 1 = nur Warnung (Datei hat sich beim Lesen geändert, z. B. Tailscale-Protokoll), ab 2 = echter Fehler
+  [ $rc -le 1 ] || { rm -f "$t.tgz"; return 1; }
   echo "$t.tgz"
+}
+popis_datoteka() { # Liste „Pfad<Tab>Größe“ aller übertragenen Dateien eines Podaci-Ordners
+  ( cd "$1" && find . -path ./kopije -prune -o -type f ! -name 'evidencija.db' ! -name 'evidencija.db-*' -printf '%P\t%s\n' ) | LC_ALL=C sort
+}
+
+# Kopie in Stücken holen: reißt die Verbindung ab, geht es beim letzten Stück weiter statt von vorne.
+DIO=1048576        # Stückgröße 1 MB
+dohvati() { # dohvati ziel.tgz höchstdauer_s [seit]
+  local ziel=$1 rok=$(( $(jetzt) + $2 )) seit=${3:-} info id vel sha od=0 n prekida=0 pocetak rc
+  pocetak=$(jetzt); rm -f "$ziel" "$ziel.dio"; : > "$ziel"
+  info=$(pc GET "/snimka/nova?seit=$seit" 180) || { log "Kopie holen: Partner konnte keine Kopie erstellen (curl $?)"; return 1; }
+  id=$(jq -r '.id // empty' <<<"$info"); vel=$(jq -r '.velicina // 0' <<<"$info"); sha=$(jq -r '.sha256 // empty' <<<"$info")
+  [ -n "$id" ] && [ "$vel" -gt 0 ] || { log "Kopie holen: ungültige Antwort"; return 1; }
+  while [ "$od" -lt "$vel" ]; do
+    if [ "$(jetzt)" -ge "$rok" ]; then
+      log "Kopie holen: Zeit abgelaufen bei $((od / 1024)) von $((vel / 1024)) KB ($prekida Abbrüche)"
+      rm -f "$ziel" "$ziel.dio"; pc POST /snimka/gotovo 10 >/dev/null; return 1
+    fi
+    n=$(( vel - od < DIO ? vel - od : DIO ))
+    pc GET "/snimka/dio?id=$id&od=$od&n=$n" 60 --connect-timeout 10 --speed-limit 1000 --speed-time 12 -o "$ziel.dio"; rc=$?
+    if [ $rc = 0 ] && [ "$(stat -c %s "$ziel.dio" 2>/dev/null)" = "$n" ]; then
+      cat "$ziel.dio" >> "$ziel"; od=$((od + n))
+    else
+      prekida=$((prekida + 1)); [ $prekida -le 3 ] && log "Kopie holen: Abriss bei $((od / 1024)) KB (curl $rc) – weiter ab dort"
+      sleep 2
+    fi
+  done
+  rm -f "$ziel.dio"; pc POST /snimka/gotovo 10 >/dev/null
+  if [ "$(sha256sum "$ziel" | cut -d' ' -f1)" != "$sha" ]; then log "Kopie holen: Prüfsumme falsch"; rm -f "$ziel"; return 1; fi
+  log "Kopie geholt: $((vel / 1024)) KB in $(( $(jetzt) - pocetak )) s, $prekida Abbrüche"
 }
 
 uvoz() { # uvoz datei.tgz [arhiviraj]
-  local f=$1 arh=${2:-0}
-  [ "$(uloga)" = aktivan ] && { log "Import abgelehnt: dieser Server ist aktiv"; return 1; }
   local n="$FO/novo"; rm -rf "$n"; mkdir -p "$n"
-  tar xzf "$f" -C "$n" || { log "Import: Archiv defekt"; rm -rf "$n"; return 1; }
+  tar xzf "$1" -C "$n" || { log "Import: Archiv defekt"; rm -rf "$n"; return 1; }
+  ugradi "${2:-0}"
+}
+primijeni_razliku() { # primijeni_razliku datei.tgz – Änderungen in die vorab geholte Kopie ($FO/novo) einarbeiten
+  local n="$FO/novo" p
+  tar xzf "$1" -C "$n" || { log "Import: Änderungen defekt"; return 1; }
+  # inzwischen gelöschte Dateien entfernen, danach muss die Liste genau stimmen
+  popis_datoteka "$n/Podaci" | cut -f1 | LC_ALL=C sort > "$RUN/imam"; cut -f1 "$n/popis.txt" | LC_ALL=C sort > "$RUN/treba"
+  LC_ALL=C comm -23 "$RUN/imam" "$RUN/treba" | while IFS= read -r p; do rm -f -- "$n/Podaci/$p"; done
+  rm -f "$RUN/imam" "$RUN/treba"
+  popis_datoteka "$n/Podaci" | cmp -s - "$n/popis.txt" || { log "Import: Dateien stimmen nicht mit dem Partner überein"; return 1; }
+}
+ugradi() { # ugradi [arhiviraj] – geprüften Stand aus $FO/novo einspielen
+  local arh=${1:-0} n="$FO/novo"
+  [ "$(uloga)" = aktivan ] && { log "Import abgelehnt: dieser Server ist aktiv"; rm -rf "$n"; return 1; }
   local v; v=$(jq -r '.verzija' "$n/meta.json" 2>/dev/null)
   if [ "$v" != "$(verzija)" ]; then
     log "Import abgelehnt: Version Kopie $v ≠ hier $(verzija)"; rm -rf "$n"; echo "$v" > "$RUN/sync_fehler"; return 2
@@ -269,7 +314,7 @@ ocisti_klartext() { # nur unter Sperre aufrufen; liefert immer 0
   [ $slika -gt 0 ] && log "Unverschlüsselte Ausweis-Fotos/Unterschriften in alten Ständen gelöscht: $slika"
   [ $kopija -gt 0 ] && log "Unverschlüsselte Tageskopien in alten Ständen gelöscht: $kopija"
   # Reste abgebrochener Läufe (älter als 2 h – ein laufender Vorgang ist nie so alt)
-  find "$FO" -maxdepth 1 \( -name 'snimka.*' -o -name novo -o -name dolazna.tgz \) -mmin +120 -exec rm -rf {} + 2>/dev/null
+  find "$FO" -maxdepth 1 \( -name 'snimka.*' -o -name 'izlaz.*' -o -name novo -o -name 'dolazna.tgz*' \) -mmin +120 -exec rm -rf {} + 2>/dev/null
   # nicht lesbare Stände: nichts löschen, nur einmal melden
   unklar=$(echo "$unklar" | tr ' ' '
 ' | sed '/^$/d' | sort -u | paste -sd' ' -)
@@ -288,7 +333,7 @@ ocisti_taeglich() { # beim Start und 1× am Tag; ist gerade ein anderer Vorgang 
 
 povuci() { # povuci [arhiviraj]  – Kopie vom aktiven Partner holen und einspielen
   local f="$FO/dolazna.tgz"
-  pc GET /snimka 600 -o "$f" || { log "Kopie holen fehlgeschlagen"; rm -f "$f"; return 1; }
+  dohvati "$f" 1200 || { log "Kopie holen fehlgeschlagen"; rm -f "$f"; return 1; }
   uvoz "$f" "${1:-0}"; local r=$?; rm -f "$f"; return $r
 }
 
@@ -301,11 +346,30 @@ preuzmi() { # Übernahme mit der zuletzt kopierten Identität
   return 1
 }
 
+predaja_prekini() { # predaja_prekini "Grund" – Partner bleibt aktiv
+  log "Wechsel abgebrochen: $1"
+  rm -rf "$FO/novo" "$FO/dolazna.tgz"
+  pc POST /predaja/odustani 30 >/dev/null
+  return 1
+}
 planirana_predaja() { # dieser Server übernimmt geplant vom aktiven Partner
+  local f="$FO/dolazna.tgz" n="$FO/novo" seit
   log "Geplanter Wechsel: $PARTNER → $LOK"
+  [ "$(uloga)" = pripravan ] || return 1
+  # 1. Ganze Kopie holen, während die Seite beim Partner normal weiterläuft
+  partner_status
+  [ "$(pj .verzija)" = "$(verzija)" ] || { predaja_prekini "Versionen ungleich"; return 1; }
+  dohvati "$f" 1200 || { predaja_prekini "Kopie nicht vollständig"; return 1; }
+  rm -rf "$n"; mkdir -p "$n"
+  tar xzf "$f" -C "$n" || { predaja_prekini "Archiv defekt"; return 1; }
+  seit=$(date -d "$(jq -r .vrijeme "$n/meta.json")" +%s) || { predaja_prekini "Zeitstempel fehlt"; return 1; }
+  # 2. Wartungsmodus, nur noch die letzten Änderungen holen
   # „odustani“ auch hier: die Anfrage kann beim Partner verspätet doch noch angekommen sein
-  pc POST /predaja/priprema 30 >/dev/null || { log "Partner antwortet nicht"; pc POST /predaja/odustani 30 >/dev/null; return 1; }
-  if ! povuci 1; then pc POST /predaja/odustani 30 >/dev/null; return 1; fi
+  pc POST /predaja/priprema 30 >/dev/null || { predaja_prekini "Partner antwortet nicht"; return 1; }
+  dohvati "$f" 240 "$seit" || { predaja_prekini "letzte Änderungen nicht vollständig"; return 1; }
+  primijeni_razliku "$f" || { predaja_prekini "letzte Änderungen passen nicht"; return 1; }
+  rm -f "$f"
+  ugradi 1 || { predaja_prekini "Import fehlgeschlagen"; return 1; }
   if ! pc POST /predaja/otpusti 60 >/dev/null; then pc POST /predaja/odustani 30 >/dev/null; return 1; fi
   for _ in $(seq 1 45); do ev_online_irgendwo || break; sleep 2; done
   if preuzmi; then
@@ -321,7 +385,12 @@ planirana_predaja() { # dieser Server übernimmt geplant vom aktiven Partner
 
 # Befehle, die der Partner über api.php auslöst (laufen unter Sperre)
 cmd_priprema() { [ "$(uloga)" = aktivan ] || return 1; jetzt > "$RUN/predaja_od"; touch "$WARTUNG"; log "Wechsel angefragt – Wartungsmodus"; }
-cmd_odustani() { rm -f "$RUN/predaja_od"; [ "$(uloga)" = aktivan ] && rm -f "$WARTUNG"; log "Wechsel abgebrochen"; }
+cmd_odustani() {
+  rm -f "$RUN/predaja_od" "$FO"/izlaz.*
+  [ "$(uloga)" = aktivan ] || { log "Wechsel abgebrochen"; return 0; }
+  rm -f "$WARTUNG"
+  melde "Evidencija: Wechsel abgebrochen" "$PARTNER konnte nicht übernehmen (Grund steht dort im Log). $LOK bleibt aktiv."
+}
 cmd_otpusti()  { ev_stop; postavi_ulogu pripravan; touch "$WARTUNG"; rm -f "$RUN/predaja_od"; log "Übergeben an $PARTNER – hier Standby"; }
 cmd_vrati()    { rm -f "$RUN/predaja_od"; postavi_ulogu aktivan; ev_start && rm -f "$WARTUNG"; }
 cmd_preuzmi_od_mene() { # Partner bittet: übernimm du (wird asynchron ausgeführt)
@@ -378,6 +447,7 @@ objavi() {
   if $rv; then status="Entwicklung – keine Übernahme"
   elif ! $ok; then status="Partner nicht erreichbar"
   elif [ -n "$pver" ] && [ "$pver" != "$(verzija)" ]; then status="Versionen ungleich – Sync gestoppt"
+  elif [ "$u" = aktivan ]; then [ "$(pj .sync_fehler)" = true ] && status="Sync-Fehler ($PARTNER_LOK)"
   elif [ -f "$RUN/sync_fehler" ]; then status="Sync-Fehler"; fi
   local zs; zs=$( [ "$u" = aktivan ] && pj .zadnja_sink || cat "$FO/zadnja_sink" 2>/dev/null )
   local starije=""
@@ -538,7 +608,7 @@ daemon() {
   [ -z "$(uloga)" ] && postavi_ulogu "$(opt '.failover_pocetna_uloga' | sed 's/^$/aktivan/')"
   log "Start – Standort $LOK, Partner $PARTNER, Rolle $(uloga)"
   touch "$WARTUNG"            # sicher starten
-  rm -f "$RUN"/seite_* "$RUN"/popravak* "$RUN/predaja_od" "$RUN/klartext_tag"
+  rm -f "$RUN"/seite_* "$RUN"/popravak* "$RUN/predaja_od" "$RUN/klartext_tag" "$FO"/izlaz.* "$FO"/snimka.*.tgz
   ctl_start
 
   # warten, bis der Steuerknoten läuft (max. 3 min)
@@ -654,7 +724,7 @@ zaustavljanje() { # beim Stoppen des Add-ons: Partner vorwarnen
 # ---------------------------------------------------------------- Aufruf
 case "${1:-}" in
   daemon) daemon ;;
-  snimka) snimka ;;
+  snimka) snimka "${2:-}" ;;
   povuci) povuci "${2:-0}" ;;
   preuzmi) preuzmi ;;
   planirana_predaja) touch "$RUN/predaja"; PARTNER_LOK=$(echo "$PARTNER" | sed 's/^evidencija-ctl-//' | tr '[:lower:]' '[:upper:]'); planirana_predaja; r=$?; rm -f "$RUN/predaja"; exit $r ;;
@@ -674,7 +744,8 @@ case "${1:-}" in
       --argjson ev "$(ev_laeuft_lokal && echo true || echo false)" --arg adr "$(cat "$FO/adresa" 2>/dev/null)" \
       --argjson sa "$(seite_aus_sek)" --argjson pop "$(popravak_u_tijeku && echo true || echo false)" \
       --arg ap "$(cat "$FO/auto_predaja" 2>/dev/null || echo 0)" \
+      --argjson sf "$([ -f "$RUN/sync_fehler" ] && echo true || echo false)" \
       '{lokacija:$lok, uloga:$ul, verzija:$v, zadnja_sink:$zs, aktivan_od:($od|tonumber), razvoj:$rv, ev_radi:$ev, adresa:$adr,
-        seite_aus_sek:$sa, popravak:$pop, auto_predaja:($ap|tonumber)}' ;;
+        seite_aus_sek:$sa, popravak:$pop, auto_predaja:($ap|tonumber), sync_fehler:$sf}' ;;
   *) echo "Befehl?"; exit 1 ;;
 esac
